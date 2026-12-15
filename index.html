@@ -946,6 +946,18 @@
       <p>Sign in to access your shop ledger</p>
     </div>
 
+    <div id="biometricLoginBox" style="display:none; flex-direction:column; gap:12px; margin-bottom:14px">
+      <button type="button" class="btn btn-primary" id="btnFaceIdLogin" style="height:48px; font-size:15px; width:100%">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3H5a2 2 0 0 0-2 2v2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M16 8v2"/><path d="M8 8v2"/><path d="M9 16a4 4 0 0 0 6 0"/><path d="M12 8v5h-1"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M17 21h2a2 2 0 0 0 2-2v-2"/></svg>
+        Unlock with Face ID / Biometrics
+      </button>
+      <div style="display:flex; align-items:center; gap:10px; color:var(--text-muted); font-size:12px">
+        <span style="flex:1; height:1px; background:var(--border)"></span>
+        <span>or sign in with password</span>
+        <span style="flex:1; height:1px; background:var(--border)"></span>
+      </div>
+    </div>
+
     <form id="loginForm" style="display:flex; flex-direction:column; gap:14px">
       <div class="login-error" id="loginError"></div>
       <div class="field">
@@ -1113,6 +1125,7 @@
           </div>
         </div>
 
+        <div id="biometricPromoBanner" style="display:none; margin-bottom:16px"></div>
         <div id="dashEmptyBanner" style="display:none; margin-bottom:18px"></div>
 
         <div class="dash-grid">
@@ -1534,6 +1547,22 @@
 
       <div style="border-top:1px solid var(--border); padding-top:14px">
         <div style="font-size:13px; font-weight:700; margin-bottom:8px">Security &amp; Login Credentials (SHA-256 Hashed)</div>
+        <div style="background:var(--bg); border:1px solid var(--border); border-radius:13px; padding:12px; margin-bottom:12px">
+          <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap">
+            <div>
+              <div style="font-size:13px; font-weight:700">Face ID / Touch ID / Biometric Unlock</div>
+              <div id="biometricStatusText" style="font-size:12px; color:var(--text-muted)">Checking device support...</div>
+            </div>
+            <div style="display:flex; gap:8px">
+              <button type="button" class="btn btn-primary btn-sm" id="btnEnableBiometric">Enable Face ID</button>
+              <button type="button" class="btn btn-danger-ghost btn-sm" id="btnDisableBiometric" style="display:none">Disable</button>
+            </div>
+          </div>
+          <label style="display:flex; align-items:center; gap:8px; font-size:12.5px; color:var(--text-secondary); cursor:pointer; margin-top:10px">
+            <input type="checkbox" id="settingRequireBiometricOnOpen" style="width:16px; height:16px; accent-color:var(--primary)" />
+            Lock when app closes (ask Face ID / Unlock on next open)
+          </label>
+        </div>
         <div class="form-grid-2" style="margin-bottom:8px">
           <div class="field">
             <label for="secCurPass">Current Password</label>
@@ -1682,6 +1711,22 @@
       const utf8 = unescape(encodeURIComponent(text));
       return sha256PureJS(utf8);
     }
+
+    const bufToB64Url = (buf) => {
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    };
+
+    const b64UrlToBuf = (str) => {
+      const pad = "=".repeat((4 - (str.length % 4)) % 4);
+      const b64 = (str + pad).replace(/-/g, "+").replace(/_/g, "/");
+      const bin = atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return bytes.buffer;
+    };
 
     const todayISO = () => {
       const d = new Date();
@@ -1899,15 +1944,24 @@
         this.isSyncing = false;
         this.eventsBound = false;
         this.auth = { userHash: DEFAULT_USER_HASH, passHash: DEFAULT_PASS_HASH };
+        this.biometric = { enabled: false, credentialId: "", requireOnOpen: false, promoDismissed: false };
+        this.biometricSupported = false;
       }
 
       async init() {
         await this.db.init();
         await this.loadAll();
-        const authMeta = await this.db.getOne("meta", "auth");
+        const [authMeta, bioMeta] = await Promise.all([
+          this.db.getOne("meta", "auth"),
+          this.db.getOne("meta", "biometric")
+        ]);
         if (authMeta && authMeta.value && authMeta.value.userHash && authMeta.value.passHash) {
           this.auth = authMeta.value;
         }
+        if (bioMeta && bioMeta.value) {
+          this.biometric = { ...this.biometric, ...bioMeta.value };
+        }
+        this.biometricSupported = await this.checkBiometricSupport();
         this.applyTheme(this.settings.theme);
         document.getElementById("loginShopTitle").textContent = this.settings.shopName || "ShopKhata";
         this.bindAuthEvents();
@@ -1917,11 +1971,25 @@
         }
 
         const expectedSession = await sha256Hex(this.auth.userHash + ":" + this.auth.passHash);
-        const storedSession = localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY);
+        const storedSession = this.biometric.requireOnOpen
+                ? sessionStorage.getItem(SESSION_KEY)
+                : (localStorage.getItem(SESSION_KEY) || sessionStorage.getItem(SESSION_KEY));
         if (storedSession === expectedSession) {
           this.unlockApp();
         } else {
           this.showLoginScreen();
+        }
+      }
+
+      async checkBiometricSupport() {
+        try {
+          if (!window.PublicKeyCredential || !window.isSecureContext) return false;
+          if (typeof PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable === "function") {
+            return await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable();
+          }
+          return true;
+        } catch {
+          return false;
         }
       }
 
@@ -1935,6 +2003,18 @@
           const inp = document.getElementById("loginPassword");
           inp.type = inp.type === "password" ? "text" : "password";
         });
+        document.getElementById("btnFaceIdLogin").addEventListener("click", () => this.unlockWithBiometric());
+        document.getElementById("btnEnableBiometric").addEventListener("click", () => this.enableBiometric());
+        document.getElementById("btnDisableBiometric").addEventListener("click", () => this.disableBiometric());
+        document.getElementById("settingRequireBiometricOnOpen").addEventListener("change", async (e) => {
+          this.biometric.requireOnOpen = e.target.checked;
+          await this.db.put("meta", { key: "biometric", value: this.biometric });
+          if (this.biometric.requireOnOpen) {
+            const s = localStorage.getItem(SESSION_KEY);
+            if (s) sessionStorage.setItem(SESSION_KEY, s);
+            localStorage.removeItem(SESSION_KEY);
+          }
+        });
         document.getElementById("btnLogoutSidebar").addEventListener("click", () => this.logout());
         document.getElementById("btnLogoutTop").addEventListener("click", () => this.logout());
         document.getElementById("btnUpdateCreds").addEventListener("click", () => this.updateCredentials());
@@ -1947,7 +2027,173 @@
         requestAnimationFrame(() => screen.classList.remove("hidden"));
         document.getElementById("loginError").style.display = "none";
         document.getElementById("loginPassword").value = "";
-        setTimeout(() => document.getElementById("loginUsername").focus(), 100);
+        const bioBox = document.getElementById("biometricLoginBox");
+        const canUseBio = this.biometric.enabled && Boolean(this.biometric.credentialId) && Boolean(window.PublicKeyCredential) && window.isSecureContext;
+        bioBox.style.display = canUseBio ? "flex" : "none";
+        if (!canUseBio) {
+          setTimeout(() => document.getElementById("loginUsername").focus(), 100);
+        }
+      }
+
+      async enableBiometric() {
+        if (!window.PublicKeyCredential || !window.isSecureContext) {
+          this.toast("Face ID / Biometrics requires HTTPS (e.g., GitHub Pages)");
+          return;
+        }
+        try {
+          const challenge = new Uint8Array(32);
+          crypto.getRandomValues(challenge);
+          const userIdBytes = new Uint8Array(16);
+          crypto.getRandomValues(userIdBytes);
+          const rp = { name: this.settings.shopName || "ShopKhata" };
+          if (location.hostname) rp.id = location.hostname;
+
+          const cred = await navigator.credentials.create({
+            publicKey: {
+              challenge,
+              rp,
+              user: {
+                id: userIdBytes,
+                name: "shop-owner",
+                displayName: this.settings.shopName || "ShopKhata Owner"
+              },
+              pubKeyCredParams: [
+                { type: "public-key", alg: -7 },
+                { type: "public-key", alg: -257 }
+              ],
+              authenticatorSelection: {
+                authenticatorAttachment: "platform",
+                userVerification: "required",
+                residentKey: "preferred"
+              },
+              timeout: 60000
+            }
+          });
+          if (!cred || !cred.rawId) throw new Error("Biometric setup canceled");
+          this.biometric.enabled = true;
+          this.biometric.credentialId = bufToB64Url(cred.rawId);
+          this.biometric.promoDismissed = true;
+          await this.db.put("meta", { key: "biometric", value: this.biometric });
+          this.updateBiometricSettingsUI();
+          this.renderBiometricPromo();
+          this.toast("Face ID / Biometric unlock enabled!");
+        } catch (err) {
+          this.toast("Biometric setup canceled or unavailable");
+        }
+      }
+
+      async disableBiometric() {
+        this.biometric.enabled = false;
+        this.biometric.credentialId = "";
+        this.biometric.requireOnOpen = false;
+        await this.db.put("meta", { key: "biometric", value: this.biometric });
+        this.updateBiometricSettingsUI();
+        this.toast("Face ID / Biometric unlock disabled");
+      }
+
+      async unlockWithBiometric() {
+        const errEl = document.getElementById("loginError");
+        const card = document.getElementById("loginCard");
+        if (!this.biometric.enabled || !this.biometric.credentialId) return;
+        try {
+          const challenge = new Uint8Array(32);
+          crypto.getRandomValues(challenge);
+          const pubKey = {
+            challenge,
+            allowCredentials: [{
+              type: "public-key",
+              id: b64UrlToBuf(this.biometric.credentialId),
+              transports: ["internal"]
+            }],
+            userVerification: "required",
+            timeout: 60000
+          };
+          if (location.hostname) pubKey.rpId = location.hostname;
+
+          const assertion = await navigator.credentials.get({ publicKey: pubKey });
+          if (!assertion || bufToB64Url(assertion.rawId) !== this.biometric.credentialId) {
+            throw new Error("Credential mismatch");
+          }
+          // Check User Verified (UV) flag (bit 2 = 0x04 at byte 32 of authenticatorData)
+          const authData = new Uint8Array(assertion.response.authenticatorData);
+          if (authData.length < 33 || (authData[32] & 0x04) === 0) {
+            throw new Error("Biometric verification required");
+          }
+
+          errEl.style.display = "none";
+          const remember = document.getElementById("loginRemember").checked && !this.biometric.requireOnOpen;
+          const sessionToken = await sha256Hex(this.auth.userHash + ":" + this.auth.passHash);
+          sessionStorage.setItem(SESSION_KEY, sessionToken);
+          if (remember) localStorage.setItem(SESSION_KEY, sessionToken);
+          else localStorage.removeItem(SESSION_KEY);
+          this.unlockApp();
+        } catch (err) {
+          errEl.textContent = "Face ID / Biometric unlock failed or canceled. Use password or try again.";
+          errEl.style.display = "block";
+          card.classList.remove("shake");
+          void card.offsetWidth;
+          card.classList.add("shake");
+        }
+      }
+
+      updateBiometricSettingsUI() {
+        const txt = document.getElementById("biometricStatusText");
+        const btnEn = document.getElementById("btnEnableBiometric");
+        const btnDis = document.getElementById("btnDisableBiometric");
+        const chk = document.getElementById("settingRequireBiometricOnOpen");
+        if (!txt) return;
+        chk.checked = Boolean(this.biometric.requireOnOpen);
+        chk.disabled = !this.biometric.enabled;
+
+        if (!window.PublicKeyCredential || !window.isSecureContext) {
+          txt.textContent = "Requires HTTPS (available automatically on GitHub Pages)";
+          btnEn.style.display = "none";
+          btnDis.style.display = "none";
+        } else if (this.biometric.enabled && this.biometric.credentialId) {
+          txt.textContent = "Enabled on this device — 1-tap Face ID / Touch ID active";
+          btnEn.textContent = "Re-register";
+          btnEn.style.display = "inline-flex";
+          btnDis.style.display = "inline-flex";
+        } else {
+          txt.textContent = this.biometricSupported
+                  ? "Ready on this device — tap Enable to use Face ID / Touch ID"
+                  : "Tap Enable to test platform biometrics on this device";
+          btnEn.textContent = "Enable Face ID";
+          btnEn.style.display = "inline-flex";
+          btnDis.style.display = "none";
+        }
+      }
+
+      renderBiometricPromo() {
+        const banner = document.getElementById("biometricPromoBanner");
+        if (!banner) return;
+        if (this.biometricSupported && !this.biometric.enabled && !this.biometric.promoDismissed) {
+          banner.style.display = "block";
+          banner.innerHTML = `
+              <div class="card card-pad" style="display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; border-color:var(--primary-glow); background:linear-gradient(135deg, var(--bg-elevated), var(--primary-soft))">
+                <div style="display:flex; align-items:center; gap:12px; min-width:0">
+                  <div class="kpi-icon" style="background:var(--primary-soft); color:var(--primary); flex-shrink:0">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M7 3H5a2 2 0 0 0-2 2v2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M16 8v2"/><path d="M8 8v2"/><path d="M9 16a4 4 0 0 0 6 0"/><path d="M12 8v5h-1"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M17 21h2a2 2 0 0 0 2-2v-2"/></svg>
+                  </div>
+                  <div>
+                    <div style="font-size:13.5px; font-weight:700">Enable Face ID / Biometric Unlock</div>
+                    <div style="font-size:12px; color:var(--text-secondary)">Unlock ShopKhata with 1 tap instead of typing your password each time.</div>
+                  </div>
+                </div>
+                <div style="display:flex; gap:8px">
+                  <button type="button" class="btn btn-ghost btn-sm" id="btnDismissBioPromo">Not now</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btnAcceptBioPromo">Enable Face ID</button>
+                </div>
+              </div>`;
+          document.getElementById("btnAcceptBioPromo").onclick = () => this.enableBiometric();
+          document.getElementById("btnDismissBioPromo").onclick = async () => {
+            this.biometric.promoDismissed = true;
+            await this.db.put("meta", { key: "biometric", value: this.biometric });
+            banner.style.display = "none";
+          };
+        } else {
+          banner.style.display = "none";
+        }
       }
 
       async handleLoginSubmit() {
@@ -1965,10 +2211,11 @@
         if (uHash === this.auth.userHash && pHash === this.auth.passHash) {
           errEl.style.display = "none";
           const sessionToken = await sha256Hex(this.auth.userHash + ":" + this.auth.passHash);
-          if (remember) {
+          sessionStorage.setItem(SESSION_KEY, sessionToken);
+          if (remember && !this.biometric.requireOnOpen) {
             localStorage.setItem(SESSION_KEY, sessionToken);
           } else {
-            sessionStorage.setItem(SESSION_KEY, sessionToken);
+            localStorage.removeItem(SESSION_KEY);
           }
           this.unlockApp();
         } else {
@@ -1987,6 +2234,7 @@
         document.getElementById("appShell").style.display = "flex";
         this.syncPeriodUI();
         this.renderAll();
+        this.renderBiometricPromo();
         this.updateSyncPill();
         if (this.isCloudConfigured() && navigator.onLine) {
           this.syncStartup();
@@ -2485,6 +2733,7 @@
         document.getElementById("settingSecretToken").value = this.settings.secretToken || "";
         document.getElementById("settingAutoSync").checked = this.settings.autoSync !== false;
         this.updateSettingsCloudUI();
+        this.updateBiometricSettingsUI();
         this.openModal("settingsModal");
       }
 
